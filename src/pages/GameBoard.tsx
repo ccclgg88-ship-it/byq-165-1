@@ -17,10 +17,17 @@ import type {
 import {
   formatMinutes,
   snapToGrid,
-  validatePlacement,
+  validateSegmentPlacement,
   validateAll,
   calculateUtilization,
   calculateStars,
+  getTaskRemainingDuration,
+  getTaskPlacementInfo,
+  generateSegmentId,
+  splitSegment,
+  mergeSegments,
+  getTaskSegments,
+  canMergeAdjacentSegments,
 } from '@/utils/gameLogic';
 import { useGameStore } from '@/store/gameStore';
 import Timeline from '@/components/Timeline';
@@ -41,6 +48,7 @@ export default function GameBoard() {
   const [placedTasks, setPlacedTasks] = useState<PlacedTask[]>([]);
   const [history, setHistory] = useState<PlacedTask[][]>([]);
   const [dragTask, setDragTask] = useState<TaskBlock | null>(null);
+  const [draggingSegment, setDraggingSegment] = useState<PlacedTask | null>(null);
   const [dropPreview, setDropPreview] = useState<DropPreview | null>(null);
   const [showResult, setShowResult] = useState(false);
   const [resultData, setResultData] = useState<{
@@ -59,100 +67,204 @@ export default function GameBoard() {
     }
   }, [level, isLevelUnlocked, navigate]);
 
-  const placedTaskIds = useMemo(
-    () => new Set(placedTasks.map((p) => p.taskId)),
-    [placedTasks]
-  );
-
-  const unplacedTasks = useMemo(() => {
-    if (!level) return [];
-    return level.tasks.filter((t) => !placedTaskIds.has(t.id));
-  }, [level, placedTaskIds]);
-
-  const allPlaced = useMemo(
-    () => level && level.tasks.length === placedTasks.length,
-    [level, placedTasks]
-  );
+  const allFullyPlaced = useMemo(() => {
+    if (!level) return false;
+    return level.tasks.every(
+      (task) => getTaskPlacementInfo(placedTasks, task).isFullyPlaced
+    );
+  }, [level, placedTasks]);
 
   const currentUtilization = useMemo(
     () => calculateUtilization(placedTasks),
     [placedTasks]
   );
 
+  const pushHistory = useCallback(() => {
+    setHistory((h) => [...h, [...placedTasks]]);
+  }, [placedTasks]);
+
   const handleDragStart = useCallback((task: TaskBlock) => {
     setDragTask(task);
+    setDraggingSegment(null);
+  }, []);
+
+  const handleSegmentDragStart = useCallback((segment: PlacedTask) => {
+    setDraggingSegment(segment);
+    setDragTask(null);
   }, []);
 
   const handleDragEnd = useCallback(() => {
     setDragTask(null);
+    setDraggingSegment(null);
     setDropPreview(null);
   }, []);
 
+  const getPreviewDuration = useCallback((): Minutes => {
+    if (draggingSegment) {
+      return draggingSegment.endTime - draggingSegment.startTime;
+    }
+    if (dragTask && level) {
+      if (!dragTask.splittable) return dragTask.duration;
+      const remaining = getTaskRemainingDuration(placedTasks, dragTask);
+      const existingSegments = getTaskSegments(placedTasks, dragTask.id);
+      if (existingSegments.length === 0) return dragTask.duration;
+      return remaining;
+    }
+    return 0;
+  }, [dragTask, draggingSegment, level, placedTasks]);
+
   const handleDragOverTimeline = useCallback(
-    (e: React.DragEvent, timelineTop: number, pxPerMinute: number) => {
-      if (!dragTask || !level || !timelineRef.current) return;
+    (e: React.DragEvent, pxPerMinute: number) => {
+      if (!level || !timelineRef.current) return;
+      if (!dragTask && !draggingSegment) return;
       e.preventDefault();
 
+      const duration = getPreviewDuration();
+      if (duration <= 0) return;
+
       const rect = timelineRef.current.getBoundingClientRect();
-      const relativeY = e.clientY - rect.top - timelineTop;
+      const scrollTop = timelineRef.current.scrollTop || 0;
+      const relativeY = e.clientY - rect.top + scrollTop;
       let rawMinutes = Math.round(relativeY / pxPerMinute);
       let startTime = snapToGrid(rawMinutes, level.gridSize);
-      startTime = Math.max(0, Math.min(24 * 60 - dragTask.duration, startTime));
-      const endTime = startTime + dragTask.duration;
+      startTime = Math.max(0, Math.min(24 * 60 - duration, startTime));
+      const endTime = startTime + duration;
 
-      const others = placedTasks.filter((p) => p.taskId !== dragTask.id);
-      const testPlacement: PlacedTask = {
-        taskId: dragTask.id,
+      const taskId = dragTask ? dragTask.id : draggingSegment?.taskId || '';
+      const segmentId = draggingSegment?.segmentId;
+
+      const testSegment: PlacedTask = {
+        taskId,
+        segmentId: segmentId || generateSegmentId(taskId),
         startTime,
         endTime,
       };
 
-      const { valid } = validatePlacement(
-        testPlacement,
+      const others = segmentId
+        ? placedTasks.filter((p) => p.segmentId !== segmentId)
+        : placedTasks;
+
+      const { valid } = validateSegmentPlacement(
+        testSegment,
         others,
         level.constraints,
         level.tasks
       );
 
       setDropPreview({
-        taskId: dragTask.id,
+        taskId,
+        segmentId: segmentId || undefined,
         startTime,
         endTime,
         isValid: valid,
       });
     },
-    [dragTask, level, placedTasks]
+    [dragTask, draggingSegment, level, placedTasks, getPreviewDuration]
   );
 
   const handleDropTimeline = useCallback(
     (e: React.DragEvent) => {
-      if (!dragTask || !dropPreview || !level) return;
+      if (!dropPreview || !level) return;
       e.preventDefault();
 
-      if (dropPreview.isValid) {
-        setHistory((h) => [...h, placedTasks]);
-        const others = placedTasks.filter((p) => p.taskId !== dragTask.id);
-        const newPlaced: PlacedTask = {
+      if (!dropPreview.isValid) {
+        setDragTask(null);
+        setDraggingSegment(null);
+        setDropPreview(null);
+        return;
+      }
+
+      pushHistory();
+
+      if (draggingSegment) {
+        setPlacedTasks((prev) =>
+          prev.map((p) =>
+            p.segmentId === draggingSegment.segmentId
+              ? {
+                  ...p,
+                  startTime: dropPreview.startTime,
+                  endTime: dropPreview.endTime,
+                }
+              : p
+          )
+        );
+      } else if (dragTask) {
+        const newSegment: PlacedTask = {
           taskId: dragTask.id,
+          segmentId: generateSegmentId(dragTask.id),
           startTime: dropPreview.startTime,
           endTime: dropPreview.endTime,
         };
-        setPlacedTasks([...others, newPlaced]);
-        setValidationIssues([]);
+        setPlacedTasks((prev) => [...prev, newSegment]);
       }
+
+      setValidationIssues([]);
       setDragTask(null);
+      setDraggingSegment(null);
       setDropPreview(null);
     },
-    [dragTask, dropPreview, level, placedTasks]
+    [dropPreview, level, draggingSegment, dragTask, pushHistory]
   );
 
-  const handleRemoveTask = useCallback(
-    (taskId: string) => {
-      setHistory((h) => [...h, placedTasks]);
-      setPlacedTasks((prev) => prev.filter((p) => p.taskId !== taskId));
+  const handleSplitSegment = useCallback(
+    (segmentId: string, splitAt: Minutes) => {
+      if (!level) return;
+      const segment = placedTasks.find((p) => p.segmentId === segmentId);
+      if (!segment) return;
+      const task = level.tasks.find((t) => t.id === segment.taskId);
+      if (!task) return;
+
+      const result = splitSegment(segment, splitAt, task);
+      if (!result) return;
+
+      pushHistory();
+      setPlacedTasks((prev) => {
+        const filtered = prev.filter((p) => p.segmentId !== segmentId);
+        return [...filtered, result[0], result[1]];
+      });
       setValidationIssues([]);
     },
-    [placedTasks]
+    [level, placedTasks, pushHistory]
+  );
+
+  const handleRemoveSegment = useCallback(
+    (segmentId: string) => {
+      pushHistory();
+      setPlacedTasks((prev) => prev.filter((p) => p.segmentId !== segmentId));
+      setValidationIssues([]);
+    },
+    [pushHistory]
+  );
+
+  const handleMergeAdjacent = useCallback(
+    (taskId: string) => {
+      if (!level) return;
+      const task = level.tasks.find((t) => t.id === taskId);
+      if (!task) return;
+
+      const segments = getTaskSegments(placedTasks, taskId);
+      if (segments.length < 2) return;
+
+      for (let i = 0; i < segments.length - 1; i++) {
+        if (segments[i].endTime === segments[i + 1].startTime) {
+          const merged = mergeSegments(segments[i], segments[i + 1], task);
+          if (merged) {
+            pushHistory();
+            setPlacedTasks((prev) => {
+              const filtered = prev.filter(
+                (p) =>
+                  p.segmentId !== segments[i].segmentId &&
+                  p.segmentId !== segments[i + 1].segmentId
+              );
+              return [...filtered, merged];
+            });
+            setValidationIssues([]);
+            return;
+          }
+        }
+      }
+    },
+    [level, placedTasks, pushHistory]
   );
 
   const handleUndo = useCallback(() => {
@@ -165,10 +277,10 @@ export default function GameBoard() {
 
   const handleReset = useCallback(() => {
     if (placedTasks.length === 0) return;
-    setHistory((h) => [...h, placedTasks]);
+    pushHistory();
     setPlacedTasks([]);
     setValidationIssues([]);
-  }, [placedTasks]);
+  }, [placedTasks, pushHistory]);
 
   const handleCheck = useCallback(() => {
     if (!level) return;
@@ -189,14 +301,15 @@ export default function GameBoard() {
       const issues: string[] = [];
       if (result.unplacedTasks.length > 0) {
         const names = result.unplacedTasks
-          .map(
-            (id) => level.tasks.find((t) => t.id === id)?.name || id
-          )
+          .map((id) => level.tasks.find((t) => t.id === id)?.name || id)
           .join('、');
-        issues.push(`未放置任务：${names}`);
+        issues.push(`未放置完成：${names}`);
       }
       if (result.overlaps.length > 0) {
         issues.push(`存在 ${result.overlaps.length} 处任务重叠`);
+      }
+      if (result.selfOverlaps.length > 0) {
+        issues.push(`存在 ${result.selfOverlaps.length} 处自身段重叠`);
       }
       if (result.constraintViolations.length > 0) {
         const cids = [...new Set(result.constraintViolations.map((v) => v.split(':')[1]))];
@@ -204,6 +317,12 @@ export default function GameBoard() {
           .map((id) => level.constraints.find((c) => c.id === id)?.label || id)
           .join('、');
         issues.push(`违反约束：${labels}`);
+      }
+      if (result.durationMismatches.length > 0) {
+        const names = result.durationMismatches
+          .map((id) => level.tasks.find((t) => t.id === id)?.name || id)
+          .join('、');
+        issues.push(`时长不匹配：${names}`);
       }
       setValidationIssues(issues);
     }
@@ -289,9 +408,9 @@ export default function GameBoard() {
             </button>
             <button
               onClick={handleCheck}
-              disabled={!allPlaced}
+              disabled={!allFullyPlaced}
               className={`rounded-xl px-4 py-2.5 flex items-center gap-2 font-medium transition-all ${
-                allPlaced
+                allFullyPlaced
                   ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-lg hover:shadow-emerald-500/30 hover:-translate-y-0.5'
                   : 'glass text-slate-500 cursor-not-allowed'
               }`}
@@ -351,10 +470,10 @@ export default function GameBoard() {
               <div className="flex items-center gap-3">
                 <div className="text-right">
                   <div className="text-[10px] uppercase tracking-wider text-slate-500">
-                    已放置
+                    已放置段
                   </div>
                   <div className="font-display text-sm font-bold text-slate-200">
-                    {placedTasks.length}/{level.tasks.length}
+                    {placedTasks.length} 段
                   </div>
                 </div>
                 <div className="w-px h-8 bg-slate-700" />
@@ -377,10 +496,14 @@ export default function GameBoard() {
                 level={level}
                 placedTasks={placedTasks}
                 dropPreview={dropPreview}
+                draggingSegmentId={draggingSegment?.segmentId || null}
                 onDragOver={handleDragOverTimeline}
                 onDrop={handleDropTimeline}
-                onRemoveTask={handleRemoveTask}
-                draggingTaskId={dragTask?.id || null}
+                onSegmentDragStart={handleSegmentDragStart}
+                onSegmentDragEnd={handleDragEnd}
+                onSplitSegment={handleSplitSegment}
+                onRemoveSegment={handleRemoveSegment}
+                onMergeAdjacent={handleMergeAdjacent}
               />
             </div>
           </div>
@@ -388,8 +511,9 @@ export default function GameBoard() {
           <div className="flex flex-col gap-4 md:gap-6">
             <ConstraintList level={level} />
             <TaskPanel
-              tasks={unplacedTasks}
+              tasks={level.tasks}
               level={level}
+              placedTasks={placedTasks}
               onDragStart={handleDragStart}
               onDragEnd={handleDragEnd}
               bestRecord={

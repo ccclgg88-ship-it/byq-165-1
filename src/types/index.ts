@@ -23,6 +23,7 @@ export interface TaskBlock {
 
 export interface PlacedTask {
   taskId: string;
+  segmentId: string;
   startTime: Minutes;
   endTime: Minutes;
 }
@@ -81,14 +82,28 @@ export interface ValidationResult {
   overlaps: Array<{ taskA: string; taskB: string }>;
   constraintViolations: string[];
   unplacedTasks: string[];
+  durationMismatches: string[];
+  selfOverlaps: string[];
 }
 
 export interface DropPreview {
   taskId: string;
+  segmentId?: string;
   startTime: Minutes;
   endTime: Minutes;
   isValid: boolean;
 }
+
+export interface TaskPlacementInfo {
+  taskId: string;
+  segments: PlacedTask[];
+  totalPlacedDuration: Minutes;
+  remainingDuration: Minutes;
+  isFullyPlaced: boolean;
+  segmentCount: number;
+}
+
+export type SplitDragSource = 'panel' | 'timeline';
 
 export const TOTAL_MINUTES_IN_DAY = 24 * 60;
 

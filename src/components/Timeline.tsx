@@ -1,20 +1,30 @@
-import { useRef, useMemo } from 'react';
+import { useRef, useMemo, useState } from 'react';
 import type {
   LevelConfig,
   PlacedTask,
   DropPreview,
   Minutes,
+  TaskBlock,
 } from '@/types';
-import { formatMinutes } from '@/utils/gameLogic';
+import {
+  formatMinutes,
+  splitSegment,
+  canMergeAdjacentSegments,
+} from '@/utils/gameLogic';
+import { Scissors, Merge, X } from 'lucide-react';
 
 interface TimelineProps {
   level: LevelConfig;
   placedTasks: PlacedTask[];
   dropPreview: DropPreview | null;
-  onDragOver: (e: React.DragEvent, timelineTop: number, pxPerMinute: number) => void;
+  draggingSegmentId: string | null;
+  onDragOver: (e: React.DragEvent, pxPerMinute: number) => void;
   onDrop: (e: React.DragEvent) => void;
-  onRemoveTask: (taskId: string) => void;
-  draggingTaskId: string | null;
+  onSegmentDragStart: (segment: PlacedTask, e: React.DragEvent) => void;
+  onSegmentDragEnd: () => void;
+  onSplitSegment: (segmentId: string, splitAt: Minutes) => void;
+  onRemoveSegment: (segmentId: string) => void;
+  onMergeAdjacent: (taskId: string) => void;
 }
 
 const ROW_HEIGHT_MIN = 24;
@@ -24,14 +34,20 @@ export default function Timeline({
   level,
   placedTasks,
   dropPreview,
+  draggingSegmentId,
   onDragOver,
   onDrop,
-  onRemoveTask,
-  draggingTaskId,
+  onSegmentDragStart,
+  onSegmentDragEnd,
+  onSplitSegment,
+  onRemoveSegment,
+  onMergeAdjacent,
 }: TimelineProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const pxPerMinute = PX_PER_MINUTE_SCALE;
   const totalHeight = 24 * 60 * pxPerMinute;
+
+  const [hoveredSegment, setHoveredSegment] = useState<string | null>(null);
 
   const timeMarks = useMemo(() => {
     const marks: Array<{ min: Minutes; label: string }> = [];
@@ -49,10 +65,33 @@ export default function Timeline({
     return marks;
   }, []);
 
-  const getTaskById = (id: string) => level.tasks.find((t) => t.id === id);
+  const getTaskById = (id: string): TaskBlock | undefined =>
+    level.tasks.find((t) => t.id === id);
 
   const handleDragOver = (e: React.DragEvent) => {
-    onDragOver(e, 0, pxPerMinute);
+    onDragOver(e, pxPerMinute);
+  };
+
+  const segmentsByTask = useMemo(() => {
+    const groups: Record<string, PlacedTask[]> = {};
+    for (const p of placedTasks) {
+      if (!groups[p.taskId]) groups[p.taskId] = [];
+      groups[p.taskId].push(p);
+    }
+    for (const k of Object.keys(groups)) {
+      groups[k].sort((a, b) => a.startTime - b.startTime);
+    }
+    return groups;
+  }, [placedTasks]);
+
+  const handleSplitClick = (segment: PlacedTask, task: TaskBlock) => {
+    const mid = segment.startTime + Math.floor((segment.endTime - segment.startTime) / 2);
+    const snapped = Math.round(mid / level.gridSize) * level.gridSize;
+    onSplitSegment(segment.segmentId, snapped);
+  };
+
+  const handleMergeClick = (taskId: string) => {
+    onMergeAdjacent(taskId);
   };
 
   return (
@@ -61,18 +100,14 @@ export default function Timeline({
       className="relative rounded-2xl overflow-hidden bg-midnight-950/50 border border-slate-700/40"
     >
       <div className="flex overflow-y-auto max-h-[calc(100vh-220px)] min-h-[600px]">
-        <div className="w-16 shrink-0 sticky left-0 z-20 bg-midnight-900/95 backdrop-blur-sm border-r border-slate-700/40">
+        <div className="w-16 shrink-0 sticky left-0 z-20 bg-midnight-900/95 backdrop-blur-sm border-r border-slate-700/40 relative" style={{ height: `${totalHeight}px` }}>
           {timeMarks.map((m) => (
             <div
               key={m.min}
-              className="flex items-center justify-end pr-2 text-[11px] font-mono text-slate-400 select-none"
+              className="flex items-center justify-end pr-2 text-[11px] font-mono text-slate-400 select-none absolute w-full"
               style={{
-                height: `${level.gridSize * pxPerMinute}px`,
-                marginTop: m.min === 0 ? 0 : 0,
-                transform: `translateY(-${level.gridSize * pxPerMinute / 2}px)`,
-                position: 'absolute',
                 top: `${m.min * pxPerMinute}px`,
-                width: '100%',
+                transform: `translateY(-${level.gridSize * pxPerMinute / 2}px)`,
               }}
             >
               {m.label}
@@ -145,60 +180,134 @@ export default function Timeline({
             );
           })}
 
-          {placedTasks.map((p) => {
-            const task = getTaskById(p.taskId);
+          {Object.entries(segmentsByTask).map(([taskId, segments]) => {
+            const task = getTaskById(taskId);
             if (!task) return null;
-            const top = p.startTime * pxPerMinute;
-            const height = (p.endTime - p.startTime) * pxPerMinute;
-            const isDragging = draggingTaskId === p.taskId;
+            const isMultiSegment = segments.length > 1;
+            const canMerge = isMultiSegment && canMergeAdjacentSegments(segments, task);
 
             return (
-              <div
-                key={p.taskId}
-                draggable
-                onDragStart={(e) => {
-                  e.dataTransfer.effectAllowed = 'move';
-                  e.dataTransfer.setData('text/plain', p.taskId);
-                }}
-                onDoubleClick={() => onRemoveTask(p.taskId)}
-                className={`absolute left-3 right-3 rounded-xl task-gradient shadow-lg transition-all cursor-grab hover:shadow-xl animate-bounce-in group ${
-                  isDragging ? 'dragging opacity-40' : ''
-                } bg-gradient-to-r ${task.gradient}`}
-                style={{
-                  top: `${top}px`,
-                  height: `${Math.max(height, 36)}px`,
-                  zIndex: isDragging ? 1 : 10,
-                }}
-                title="双击从时间轴移除"
-              >
-                <div className="absolute inset-0 p-2 flex items-center gap-2 overflow-hidden">
-                  <span className="text-xl shrink-0 drop-shadow-md">{task.icon}</span>
-                  <div className="flex-1 min-w-0">
-                    <div className="font-semibold text-white text-sm truncate drop-shadow-sm">
-                      {task.name}
-                    </div>
-                    <div className="text-[10px] text-white/80 font-mono flex items-center gap-1.5">
-                      <span>{formatMinutes(p.startTime)}</span>
-                      <span>→</span>
-                      <span>{formatMinutes(p.endTime)}</span>
-                      <span className="opacity-60">·</span>
-                      <span className="opacity-80">
-                        {p.endTime - p.startTime}m
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveTask(p.taskId);
+              <div key={taskId} className="contents">
+                {isMultiSegment && (
+                  <div
+                    className="absolute rounded-full z-[5]"
+                    style={{
+                      left: '6px',
+                      top: `${segments[0].startTime * pxPerMinute}px`,
+                      height: `${segments[segments.length - 1].endTime * pxPerMinute - segments[0].startTime * pxPerMinute}px`,
+                      width: '4px',
+                      background: `linear-gradient(to bottom, transparent, rgba(255,255,255,0.35), transparent)`,
+                      opacity: 0.5,
                     }}
-                    className="shrink-0 opacity-0 group-hover:opacity-100 transition-opacity bg-black/30 hover:bg-black/50 text-white rounded-full p-1"
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <path d="M18 6L6 18M6 6l12 12" />
-                    </svg>
-                  </button>
-                </div>
+                  />
+                )}
+
+                {segments.map((seg, idx) => {
+                  const top = seg.startTime * pxPerMinute;
+                  const height = (seg.endTime - seg.startTime) * pxPerMinute;
+                  const isDragging = draggingSegmentId === seg.segmentId;
+                  const isHovered = hoveredSegment === seg.segmentId;
+                  const showControls = isHovered && task.splittable;
+                  const duration = seg.endTime - seg.startTime;
+                  const minSplit = task.minSplit || task.duration;
+                  const canSplit = task.splittable && duration >= minSplit * 2;
+
+                  return (
+                    <div
+                      key={seg.segmentId}
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', seg.segmentId);
+                        e.dataTransfer.setData('segment-id', seg.segmentId);
+                        e.dataTransfer.setData('task-id', seg.taskId);
+                        onSegmentDragStart(seg, e);
+                      }}
+                      onDragEnd={onSegmentDragEnd}
+                      onMouseEnter={() => setHoveredSegment(seg.segmentId)}
+                      onMouseLeave={() => setHoveredSegment(null)}
+                      onDoubleClick={() => onRemoveSegment(seg.segmentId)}
+                      className={`absolute left-3 right-3 rounded-xl shadow-lg transition-all cursor-grab hover:shadow-xl animate-bounce-in group bg-gradient-to-r ${task.gradient} ${
+                        isDragging ? 'opacity-40' : ''
+                      }`}
+                      style={{
+                        top: `${top}px`,
+                        height: `${Math.max(height, 40)}px`,
+                        zIndex: isDragging ? 1 : 10,
+                      }}
+                      title="拖拽移动 · 双击移除该段"
+                    >
+                      <div className="absolute inset-0 p-2 flex items-center gap-2 overflow-hidden">
+                        <span className="text-lg shrink-0 drop-shadow-md">{task.icon}</span>
+                        <div className="flex-1 min-w-0">
+                          <div className="font-semibold text-white text-sm truncate drop-shadow-sm flex items-center gap-1.5">
+                            {task.name}
+                            {isMultiSegment && (
+                              <span className="shrink-0 text-[9px] px-1.5 py-0.5 rounded-full bg-black/30 text-white/90 border border-white/10">
+                                {idx + 1}/{segments.length}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-white/80 font-mono flex items-center gap-1.5">
+                            <span>{formatMinutes(seg.startTime)}</span>
+                            <span>→</span>
+                            <span>{formatMinutes(seg.endTime)}</span>
+                            <span className="opacity-60">·</span>
+                            <span className="opacity-80">{duration}m</span>
+                          </div>
+                        </div>
+
+                        <div
+                          className={`shrink-0 flex items-center gap-1 transition-opacity ${
+                            showControls ? 'opacity-100' : 'opacity-0'
+                          }`}
+                        >
+                          {canSplit && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSplitClick(seg, task);
+                              }}
+                              className="bg-black/30 hover:bg-black/50 text-white rounded-lg p-1.5 transition-colors"
+                              title="拆分此段"
+                            >
+                              <Scissors size={13} />
+                            </button>
+                          )}
+                          {canMerge && idx < segments.length - 1 && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleMergeClick(taskId);
+                              }}
+                              className="bg-black/30 hover:bg-black/50 text-white rounded-lg p-1.5 transition-colors"
+                              title="合并下一段"
+                            >
+                              <Merge size={13} />
+                            </button>
+                          )}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRemoveSegment(seg.segmentId);
+                            }}
+                            className="bg-black/30 hover:bg-rose-500/70 text-white rounded-lg p-1.5 transition-colors"
+                            title="移除该段"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isMultiSegment && (
+                        <>
+                          <div className="absolute -left-1 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white/40 border-2 border-white/60" />
+                          <div className="absolute -right-1 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white/40 border-2 border-white/60" />
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             );
           })}
@@ -212,24 +321,25 @@ export default function Timeline({
               <div
                 className={`absolute left-3 right-3 rounded-xl border-2 border-dashed backdrop-blur-sm ${
                   dropPreview.isValid
-                    ? 'drop-preview-valid border-emerald-400/80 bg-emerald-400/15'
-                    : 'drop-preview-invalid border-rose-400/80 bg-rose-400/15 animate-shake'
+                    ? 'border-emerald-400/80 bg-emerald-400/15'
+                    : 'border-rose-400/80 bg-rose-400/15 animate-shake'
                 }`}
                 style={{
                   top: `${top}px`,
-                  height: `${Math.max(height, 36)}px`,
+                  height: `${Math.max(height, 40)}px`,
                   zIndex: 20,
                   pointerEvents: 'none',
                 }}
               >
                 <div className="p-2 flex items-center gap-2 h-full">
-                  <span className="text-xl shrink-0 opacity-60">{task.icon}</span>
+                  <span className="text-lg shrink-0 opacity-60">{task.icon}</span>
                   <div className="flex-1 min-w-0">
                     <div className="font-semibold text-sm truncate opacity-70 text-white">
                       {task.name}
                     </div>
                     <div className="text-[10px] font-mono opacity-60 text-white">
-                      {formatMinutes(dropPreview.startTime)} - {formatMinutes(dropPreview.endTime)} · {task.duration}m
+                      {formatMinutes(dropPreview.startTime)} - {formatMinutes(dropPreview.endTime)} ·{' '}
+                      {dropPreview.endTime - dropPreview.startTime}m
                     </div>
                   </div>
                 </div>
